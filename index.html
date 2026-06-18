@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Neon Air Drawing App</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: #0a0a0a; 
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+            color: white; 
+            user-select: none;
+        }
+        
+        /* Canvas Setup */
+        #drawingCanvas, #cursorCanvas { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100vw; 
+            height: 100vh; 
+            pointer-events: none; 
+        }
+        #drawingCanvas { z-index: 1; }
+        #cursorCanvas { z-index: 2; }
+        
+        /* Video feeds into MediaPipe, but hidden from the user */
+        .input_video { display: none; }
+
+        /* UI Controls Layer */
+        #ui { 
+            position: absolute; 
+            bottom: 30px; 
+            left: 50%; 
+            transform: translateX(-50%); 
+            background: rgba(20, 20, 20, 0.85); 
+            padding: 15px 30px; 
+            border-radius: 40px; 
+            display: flex; 
+            gap: 25px; 
+            align-items: center; 
+            z-index: 10; 
+            border: 1px solid #333; 
+            backdrop-filter: blur(10px);
+            box-shadow: 0 10px 30px rgba(0,0,0,0.8); 
+        }
+
+        .control-group { 
+            display: flex; 
+            align-items: center; 
+            gap: 10px; 
+            font-size: 0.95em;
+        }
+
+        #status { 
+            font-weight: bold; 
+            min-width: 120px; 
+            text-align: center; 
+            font-size: 1.1em; 
+            letter-spacing: 1px;
+        }
+
+        /* Dynamic Status Colors */
+        .status-draw { color: #00ff00; text-shadow: 0 0 8px #00ff00; }
+        .status-pause { color: #ffaa00; text-shadow: 0 0 8px #ffaa00; }
+        .status-erase { color: #ff0000; text-shadow: 0 0 8px #ff0000; }
+        .status-loading { color: #888; animation: pulse 1.5s infinite; }
+
+        @keyframes pulse {
+            0% { opacity: 0.6; }
+            50% { opacity: 1; }
+            100% { opacity: 0.6; }
+        }
+
+        /* Inputs */
+        input[type="color"] { 
+            background: none; 
+            border: none; 
+            width: 35px; 
+            height: 35px; 
+            cursor: pointer; 
+            padding: 0;
+        }
+        input[type="range"] { 
+            cursor: pointer; 
+            accent-color: #00e5ff;
+        }
+
+        /* Instruction Panel */
+        .instructions { 
+            position: absolute; 
+            top: 20px; 
+            left: 20px; 
+            background: rgba(20, 20, 20, 0.7); 
+            padding: 20px; 
+            border-radius: 15px; 
+            border: 1px solid #333; 
+            z-index: 10; 
+            backdrop-filter: blur(5px);
+        }
+        .instructions h3 { margin: 0 0 15px 0; font-size: 1.2em; color: #00e5ff; }
+        .instructions ul { margin: 0; padding-left: 5px; list-style-type: none; line-height: 1.8; }
+        .instructions li span { font-size: 1.3em; margin-right: 10px; vertical-align: middle; }
+    </style>
+</head>
+<body>
+
+    <div class="instructions">
+        <h3>Gesture Controls</h3>
+        <ul>
+            <li><span>☝️</span> <b>One Finger:</b> Draw</li>
+            <li><span>✊</span> <b>Closed Fist:</b> Pause / Move</li>
+            <li><span>🖐️</span> <b>Open Palm:</b> Erase Canvas</li>
+        </ul>
+    </div>
+
+    <div id="ui">
+        <div id="status" class="status-loading">Loading AI...</div>
+        <div class="control-group">
+            <label for="colorPicker">Color</label>
+            <input type="color" id="colorPicker" value="#00e5ff">
+        </div>
+        <div class="control-group">
+            <label for="thickness">Thickness</label>
+            <input type="range" id="thickness" min="2" max="40" value="10">
+        </div>
+    </div>
+
+    <video class="input_video" autoplay playsinline></video>
+    <canvas id="drawingCanvas"></canvas>
+    <canvas id="cursorCanvas"></canvas>
+
+    <script>
+        // DOM Elements
+        const videoElement = document.querySelector('.input_video');
+        const drawingCanvas = document.getElementById('drawingCanvas');
+        const drawCtx = drawingCanvas.getContext('2d', { willReadFrequently: true });
+        const cursorCanvas = document.getElementById('cursorCanvas');
+        const cursorCtx = cursorCanvas.getContext('2d');
+        
+        const statusEl = document.getElementById('status');
+        const colorPicker = document.getElementById('colorPicker');
+        const thicknessSlider = document.getElementById('thickness');
+
+        // Drawing State Variables
+        let lastX = 0;
+        let lastY = 0;
+        let wasDrawing = false;
+
+        // Ensure canvas sizes map 1:1 with the screen
+        function resizeCanvases() {
+            // Save current drawing to prevent clearing on resize
+            const tempDraw = drawCtx.getImageData(0, 0, drawingCanvas.width || 1, drawingCanvas.height || 1);
+            
+            drawingCanvas.width = window.innerWidth;
+            drawingCanvas.height = window.innerHeight;
+            cursorCanvas.width = window.innerWidth;
+            cursorCanvas.height = window.innerHeight;
+            
+            if(drawingCanvas.width > 1) {
+               drawCtx.putImageData(tempDraw, 0, 0);
+            }
+        }
+        window.addEventListener('resize', resizeCanvases);
+        resizeCanvases();
+
+        // Helper function: Calculate 2D distance between two landmarks
+        function getDistance(p1, p2) {
+            return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+        }
+
+        // Gesture Recognition Engine
+        function detectGesture(landmarks) {
+            const wrist = landmarks[0];
+            
+            // A finger is considered "extended" if its tip is further from the wrist than its base knuckle (MCP)
+            const indexExtended = getDistance(landmarks[8], wrist) > getDistance(landmarks[5], wrist);
+            const middleExtended = getDistance(landmarks[12], wrist) > getDistance(landmarks[9], wrist);
+            const ringExtended = getDistance(landmarks[16], wrist) > getDistance(landmarks[13], wrist);
+            const pinkyExtended = getDistance(landmarks[20], wrist) > getDistance(landmarks[17], wrist);
+
+            if (indexExtended && !middleExtended && !ringExtended && !pinkyExtended) return 'DRAW';
+            if (indexExtended && middleExtended && ringExtended && pinkyExtended) return 'ERASE';
+            if (!indexExtended && !middleExtended && !ringExtended && !pinkyExtended) return 'PAUSE';
+            
+            return 'PAUSE'; // Default fallback for ambiguous hand states
+        }
+
+        // MediaPipe Callbacks
+        function onResults(results) {
+            // Clear the cursor layer every frame
+            cursorCtx.clearRect(0, 0, cursorCanvas.width, cursorCanvas.height);
+
+            // Update UI once the model loads
+            if (statusEl.innerText === "Loading AI...") {
+                statusEl.innerText = "Ready!";
+                statusEl.className = "status-pause";
+            }
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+
+                // 1. Draw hand skeleton overlay
+                cursorCtx.save();
+                // Mirror the X-axis for natural interaction
+                cursorCtx.scale(-1, 1);
+                cursorCtx.translate(-cursorCanvas.width, 0);
+                drawConnectors(cursorCtx, landmarks, HAND_CONNECTIONS, {color: 'rgba(255, 255, 255, 0.1)', lineWidth: 2});
+                drawLandmarks(cursorCtx, landmarks, {color: 'rgba(255, 255, 255, 0.3)', lineWidth: 1, radius: 2});
+                cursorCtx.restore();
+
+                // 2. Identify Gesture
+                const gesture = detectGesture(landmarks);
+                const indexTip = landmarks[8];
+
+                // Map normalized coordinates (0 to 1) to canvas pixels (and mirror X)
+                const x = (1 - indexTip.x) * drawingCanvas.width;
+                const y = indexTip.y * drawingCanvas.height;
+
+                // 3. Execute Action based on Gesture
+                if (gesture === 'DRAW') {
+                    statusEl.innerText = 'DRAWING';
+                    statusEl.className = 'status-draw';
+
+                    const color = colorPicker.value;
+                    const thickness = parseInt(thicknessSlider.value, 10);
+
+                    if (!wasDrawing) {
+                        lastX = x;
+                        lastY = y;
+                        wasDrawing = true;
+                    }
+
+                    // --- Render Neon Stroke on Drawing Canvas ---
+                    drawCtx.beginPath();
+                    drawCtx.moveTo(lastX, lastY);
+                    drawCtx.lineTo(x, y);
+                    
+                    // Outer Colored Glow
+                    drawCtx.shadowBlur = thickness * 2;
+                    drawCtx.shadowColor = color;
+                    drawCtx.strokeStyle = color;
+                    drawCtx.lineWidth = thickness;
+                    drawCtx.lineCap = 'round';
+                    drawCtx.lineJoin = 'round';
+                    drawCtx.stroke();
+
+                    // Inner White Core
+                    drawCtx.shadowBlur = 0;
+                    drawCtx.strokeStyle = '#ffffff';
+                    drawCtx.lineWidth = thickness * 0.35;
+                    drawCtx.stroke();
+
+                    lastX = x;
+                    lastY = y;
+
+                    // Draw glowing brush tip on Cursor Canvas
+                    cursorCtx.beginPath();
+                    cursorCtx.arc(x, y, thickness / 2 + 2, 0, 2 * Math.PI);
+                    cursorCtx.fillStyle = '#ffffff';
+                    cursorCtx.shadowBlur = 15;
+                    cursorCtx.shadowColor = color;
+                    cursorCtx.fill();
+
+                } else if (gesture === 'ERASE') {
+                    statusEl.innerText = 'ERASING';
+                    statusEl.className = 'status-erase';
+                    drawCtx.clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
+                    wasDrawing = false;
+                } else {
+                    statusEl.innerText = 'PAUSED';
+                    statusEl.className = 'status-pause';
+                    wasDrawing = false;
+                    
+                    // Draw dim resting cursor tip
+                    cursorCtx.beginPath();
+                    cursorCtx.arc(x, y, 6, 0, 2 * Math.PI);
+                    cursorCtx.fillStyle = 'rgba(255, 255, 255, 0.4)';
+                    cursorCtx.fill();
+                }
+            } else {
+                // No hands detected
+                wasDrawing = false;
+                if(statusEl.innerText !== "Loading AI...") {
+                    statusEl.innerText = "No Hand Found";
+                    statusEl.className = "status-loading";
+                }
+            }
+        }
+
+        // Initialize MediaPipe Hands
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 1, // Restrict to one hand for cleaner tracking
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+        hands.onResults(onResults);
+
+        // Initialize Webcam Hook
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+        
+        camera.start();
+    </script>
+</body>
+  </html>
+
